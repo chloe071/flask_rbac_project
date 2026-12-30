@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+
+{% block title %}Scenarios{% endblock %}
+
+{% block content %}
+<h2 class="mt-4">Scenarios</h2>
+
+<div class="list-group mb-4">
+  {% for scenario in scenarios %}
+  <a class="list-group-item list-group-item-action" href="{{ url_for('scenario_dashboard', scenario_id=scenario.id) }}">
+    <strong>{{ scenario.name }}</strong>
+    <div class="text-muted">{{ scenario.description or '' }}</div>
+  </a>
+  {% else %}
+  <p class="text-muted">No scenarios yet.{% if current_user.check_role('lead') %} Create the first one below.{% endif %}</p>
+  {% endfor %}
+</div>
+
+{% if current_user.check_role('lead') %}
+<div class="card"><div class="card-body">
+  <h5>Create a scenario</h5>
+  <form id="createForm">
+    <label class="form-label" for="name">Name</label>
+    <input id="name" class="form-control mb-2" maxlength="150" required>
+    <label class="form-label" for="description">Description</label>
+    <textarea id="description" class="form-control mb-2" rows="2"></textarea>
+    <button class="btn btn-primary">Create</button>
+    <div id="createError" class="text-danger mt-2"></div>
+  </form>
+</div></div>
+<script>
+document.getElementById('createForm').onsubmit = async function (e) {
+  e.preventDefault();
+  const res = await fetch("{{ url_for('create_scenario') }}", {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: document.getElementById('name').value.trim(),
+      description: document.getElementById('description').value.trim()
+    })
+  });
+  const data = await res.json();
+  if (res.ok) location.href = '/scenarios/' + data.id;
+  else document.getElementById('createError').textContent = data.error;
+};
+</script>
+{% endif %}
+{% endblock %}

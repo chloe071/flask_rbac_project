@@ -1,11 +1,14 @@
 {% extends "base.html" %}
 {% block content %}
-<h2>Analysis & Reporting for {{ scenario.name }}</h2>
+<h2 class="mt-4">Analysis: {{ scenario.name }}</h2>
 
-<canvas id="actionBreakdownChart" width="400" height="200"></canvas>
-<canvas id="userActionsChart" width="400" height="200"></canvas>
+<div class="row my-4">
+  <div class="col-md-6"><div style="position:relative; height:300px;"><canvas id="actionBreakdownChart"></canvas></div></div>
+  <div class="col-md-6"><div style="position:relative; height:300px;"><canvas id="userActionsChart"></canvas></div></div>
+</div>
 <h3>Timeline of Actions</h3>
 <ul id="timelineList"></ul>
+<a class="btn btn-link" href="{{ url_for('scenario_dashboard', scenario_id=scenario.id) }}">Back to scenario</a>
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <script>
@@ -17,25 +20,13 @@ async function fetchAnalysis() {
     const ctx1 = document.getElementById('actionBreakdownChart').getContext('2d');
     const breakdownChart = new Chart(ctx1, {
         type: 'pie',
+        options: { maintainAspectRatio: false },
         data: {
-            labels: ['Containment', 'Isolation', 'Communication'],
+            labels: Object.keys(data.breakdown).map(k => k.replaceAll('_', ' ')),
             datasets: [{
                 label: 'Actions Breakdown',
-                data: [
-                    data.breakdown.containment,
-                    data.breakdown.isolation,
-                    data.breakdown.communication
-                ],
-                backgroundColor: [
-                    'rgba(75, 192, 192, 0.7)',
-                    'rgba(255, 159, 64, 0.7)',
-                    'rgba(153, 102, 255, 0.7)'
-                ],
-                borderColor: [
-                    'rgba(75, 192, 192, 1)',
-                    'rgba(255, 159, 64, 1)',
-                    'rgba(153, 102, 255, 1)'
-                ],
+                data: Object.values(data.breakdown),
+                backgroundColor: ['#4bc0c0', '#ff9f40', '#9966ff', '#ff6384', '#36a2eb'],
                 borderWidth: 1
             }]
         }
@@ -58,7 +49,8 @@ async function fetchAnalysis() {
             }]
         },
         options: {
-            scales: { y: { beginAtZero: true } }
+            maintainAspectRatio: false,
+            scales: { y: { beginAtZero: true, ticks: { precision: 0 } } }
         }
     });
 

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<h2>Incident Replay: {{ scenario.name }}</h2>
+<h2 class="mt-4">Incident Replay: {{ scenario.name }}</h2>
 
 <div id="replay-container" style="max-width: 700px; margin: auto;">
     <div id="step-info" class="mb-3 p-3 border rounded" style="background:#f8f9fa;"></div>
@@ -11,11 +11,11 @@
     </div>
 
     <div id="timeline-list" class="list-group" style="max-height:400px; overflow-y:auto;"></div>
+<a class="btn btn-link mt-3" href="{{ url_for('scenario_dashboard', scenario_id=scenario.id) }}">Back to scenario</a>
 </div>
 
 <script>
-    // Safely injected JSON data as string
-    const timelineData = JSON.parse('{{ timeline|tojson|safe }}');
+    const timelineData = {{ timeline|tojson }};
 
     let currentIndex = 0;
     const stepInfoEl = document.getElementById("step-info");
@@ -23,20 +23,28 @@
     const prevBtn = document.getElementById("prev-btn");
     const nextBtn = document.getElementById("next-btn");
 
+    // textContent (not innerHTML) so text typed by users can never run as code.
+    function addField(label, value) {
+        const row = document.createElement('div');
+        const name = document.createElement('strong');
+        name.textContent = label + ': ';
+        row.append(name, value ?? '');
+        stepInfoEl.appendChild(row);
+    }
+
     function renderStep(index) {
         const item = timelineData[index];
-        let infoHtml = `<strong>Time:</strong> ${new Date(item.timestamp).toLocaleString()}<br/>`;
-
-        if(item.type === "action") {
-            infoHtml += `<strong>User:</strong> ${item.user}<br/>`;
-            infoHtml += `<strong>Action Type:</strong> ${item.action_type}<br/>`;
-            infoHtml += `<strong>Details:</strong> ${item.details}<br/><br/>`;
-            infoHtml += `<em>${item.explanation}</em>`;
-        } else if(item.type === "forensic") {
-            infoHtml += `<strong>Forensic Finding:</strong> [${item.severity}] ${item.description}`;
+        stepInfoEl.textContent = '';
+        addField('Time', new Date(item.timestamp).toLocaleString());
+        if (item.type === "action") {
+            addField('User', item.user);
+            addField('Action type', item.action_type.replaceAll('_', ' '));
+            addField('Details', item.details);
+            addField('Why it matters', item.explanation);
+        } else if (item.type === "forensic") {
+            addField('Severity', item.severity);
+            addField('Forensic finding', item.description);
         }
-
-        stepInfoEl.innerHTML = infoHtml;
 
         // Highlight selected
         timelineListEl.querySelectorAll(".list-group-item").forEach((el, i) => {
@@ -82,6 +90,11 @@
     };
 
     populateTimelineList();
-    renderStep(currentIndex);
+    if (timelineData.length) {
+        renderStep(currentIndex);
+    } else {
+        stepInfoEl.textContent = 'Nothing has been logged for this scenario yet.';
+        nextBtn.disabled = true;
+    }
 </script>
 {% endblock %}

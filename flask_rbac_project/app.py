@@ -1,7 +1,4 @@
-import eventlet
-eventlet.monkey_patch()
-
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 import logging
 from flask import (
     Flask, render_template, redirect, url_for, request, flash, abort, jsonify, Response
@@ -16,19 +13,19 @@ from flask_migrate import Migrate
 from functools import wraps
 import hmac
 import click
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import Counter
 from flask_socketio import SocketIO, emit, join_room, leave_room
 import random
 import requests
 from flask_caching import Cache
-from sqlalchemy.orm import joinedload
 
 import os
 
 # Setup config, cache, logging
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET_KEY") or os.urandom(32).hex()
+app.config["SESSION_COOKIE_NAME"] = "rbac_session"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL", "sqlite:///users.db")
@@ -46,10 +43,16 @@ bcrypt = Bcrypt(app)
 login_manager = LoginManager(app)
 login_manager.login_view = "login"
 migrate = Migrate(app, db)
-socketio = SocketIO(app)
+socketio = SocketIO(app, async_mode="threading")
 
 # The REST API is disabled unless API_TOKEN is set (no insecure default).
 API_TOKEN = os.getenv("API_TOKEN")
+
+# Optional: adds live headlines to the threat feed. Get a key at newsapi.org.
+NEWS_API_KEY = os.getenv("NEWS_API_KEY")
+
+# Address of the Node service in pdf-service/.
+PDF_SERVICE_URL = os.getenv("PDF_SERVICE_URL", "http://127.0.0.1:3000/generate-pdf")
 
 # Roles users may choose at registration. "lead" (admin) must be granted
 # by the `flask --app app.py make-lead <username>` command.
@@ -70,6 +73,16 @@ def roles_required(role):
         @wraps(f)
         def decorated_function(*args, **kwargs):
             if not current_user.is_authenticated or not current_user.check_role(role):
+                abort(403)
+            return f(*args, **kwargs)
+        return decorated_function
+    return decorator
+
+def any_role_required(*role_names):
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            if not current_user.is_authenticated or not any(current_user.check_role(r) for r in role_names):
                 abort(403)
             return f(*args, **kwargs)
         return decorated_function
@@ -162,6 +175,7 @@ class ActionLog(db.Model):
     action_type = db.Column(db.String(50), nullable=False)
     details = db.Column(db.Text, nullable=False)
     timestamp = db.Column(db.DateTime, default=datetime.utcnow)
+    user = db.relationship('User', backref='action_logs')
 
 class ForensicLog(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -217,13 +231,18 @@ class UserBadge(db.Model):
 # Utility functions
 
 
+def iso(value):
+    """Format a stored UTC time so browsers convert it to local time."""
+    return value.isoformat() + "Z"
+
+
 def serialize_timeline(timeline):
     serialized = []
     for item in timeline:
         new_item = {}
         for k, v in item.items():
             if isinstance(v, datetime):
-                new_item[k] = v.isoformat()
+                new_item[k] = iso(v)
             else:
                 new_item[k] = v
         serialized.append(new_item)
@@ -241,15 +260,20 @@ THREAT_IOC_POOL = [
 # Utility functions
 @cache.cached(timeout=300)
 def fetch_live_headlines():
+    if not NEWS_API_KEY:
+        return []
     try:
-        url = (
-            'https://newsapi.org/v2/everything?'
-            'q=cybersecurity OR ransomware OR malware OR threat&'
-            'sortBy=publishedAt&'
-            'pageSize=5&'
-            'apiKey=4fe052f7b09240beb2334b93dd160bd2'
+        resp = requests.get(
+            "https://newsapi.org/v2/everything",
+            params={
+                "q": "cybersecurity OR ransomware OR malware OR threat",
+                "sortBy": "publishedAt",
+                "pageSize": 5,
+            },
+            headers={"X-Api-Key": NEWS_API_KEY},
+            timeout=5,
         )
-        resp = requests.get(url, timeout=5)
+        resp.raise_for_status()
         articles = resp.json().get("articles", [])
         return [
             {"type": "Headline", "value": a["title"], "desc": a.get("description") or ""}
@@ -260,29 +284,42 @@ def fetch_live_headlines():
         return []
 
 
-# Badges awarding function
+DEFAULT_BADGES = {
+    "quick_containment": ("Quick Containment", "Logged a containment action within 5 minutes of the scenario starting."),
+    "thorough_forensics": ("Thorough Forensics", "Took part in scenarios with 10 or more forensic findings."),
+}
+
+
+def grant_badge(user, criteria):
+    badge = Badge.query.filter_by(criteria=criteria).first()
+    if not badge:
+        name, description = DEFAULT_BADGES[criteria]
+        badge = Badge(name=name, description=description, criteria=criteria)
+        db.session.add(badge)
+        db.session.flush()
+    if UserBadge.query.filter_by(user_id=user.id, badge_id=badge.id).first():
+        return None
+    db.session.add(UserBadge(user_id=user.id, badge_id=badge.id))
+    db.session.commit()
+    return badge.name
+
+
 def award_badges_for_user(user_id):
-    user = User.query.get(user_id)
+    """Give the user any badges they have earned; return the new badge names."""
+    user = db.session.get(User, user_id)
     if not user:
-        return
-
+        return []
+    earned = []
     containment_logs = ActionLog.query.filter_by(user_id=user_id, action_type='containment').all()
-    for log in containment_logs:
-        scenario_start = log.scenario.created_at
-        if (log.timestamp - scenario_start).total_seconds() <= 300:
-            badge = Badge.query.filter_by(criteria='quick_containment').first()
-            if badge and badge not in [ub.badge for ub in user.user_badges]:
-                user_badge = UserBadge(user_id=user_id, badge_id=badge.id)
-                db.session.add(user_badge)
-                db.session.commit()
+    if any((log.timestamp - log.scenario.created_at).total_seconds() <= 300 for log in containment_logs):
+        earned.append(grant_badge(user, "quick_containment"))
 
-    forensic_count = ForensicLog.query.filter(ForensicLog.scenario.has(action_logs.any(user_id=user_id))).count()
+    forensic_count = ForensicLog.query.filter(
+        ForensicLog.scenario.has(Scenario.action_logs.any(user_id=user_id))
+    ).count()
     if forensic_count >= 10:
-        badge = Badge.query.filter_by(criteria='thorough_forensics').first()
-        if badge and badge not in [ub.badge for ub in user.user_badges]:
-            user_badge = UserBadge(user_id=user_id, badge_id=badge.id)
-            db.session.add(user_badge)
-            db.session.commit()
+        earned.append(grant_badge(user, "thorough_forensics"))
+    return [name for name in earned if name]
 
 
 # Scenario branching helper functions
@@ -302,6 +339,9 @@ def evaluate_and_branch_scenario(scenario):
     return None
 
 
+ACTION_TYPES = ("investigation", "isolation", "containment", "communication", "escalate_to_lead")
+
+
 def generate_explanation(log):
     explanations = {
         "containment": "This action is to contain the threat and prevent spread.",
@@ -318,7 +358,7 @@ def generate_explanation(log):
 
 @app.route('/')
 def index():
-    return render_template('base.html')
+    return redirect(url_for('dashboard' if current_user.is_authenticated else 'login'))
 
 
 @app.route('/register', methods=['GET', 'POST'])
@@ -382,7 +422,7 @@ def logout():
 @app.route('/dashboard')
 @login_required
 def dashboard():
-    return f"Hello, {current_user.username}! Your roles: {', '.join([r.name for r in current_user.roles])}"
+    return render_template('dashboard.html', role_name=', '.join(sorted(r.name for r in current_user.roles)))
 
 
 @app.route('/analyst-dashboard')
@@ -423,7 +463,7 @@ def threat_feed():
 @app.route('/threat_feed/view')
 @login_required
 def threat_feed_view():
-    return render_template('threat_feed.html')
+    return render_template('threat_feed.html', live=bool(NEWS_API_KEY))
 
 
 @app.route('/badges')
@@ -457,7 +497,7 @@ def list_scenarios():
             "id": s.id,
             "name": s.name,
             "description": s.description,
-            "created_at": s.created_at.isoformat()
+            "created_at": iso(s.created_at)
         } for s in scenarios_paginated.items]
         return jsonify({
             "scenarios": scenarios,
@@ -468,6 +508,21 @@ def list_scenarios():
     except Exception as e:
         logger.error(f"Error in list_scenarios route: {e}")
         return jsonify({"error": "Failed to load scenarios"}), 500
+
+
+@app.route('/scenarios/view')
+@login_required
+def scenarios_page():
+    scenarios = Scenario.query.order_by(Scenario.created_at.desc()).all()
+    return render_template('scenarios.html', scenarios=scenarios)
+
+
+@app.route('/scenarios/<int:scenario_id>')
+@login_required
+def scenario_dashboard(scenario_id):
+    scenario = Scenario.query.get_or_404(scenario_id)
+    can_log = current_user.check_role('lead') or current_user.check_role('analyst')
+    return render_template('scenario.html', scenario=scenario, can_log=can_log, action_types=ACTION_TYPES)
 
 
 @app.route('/scenarios', methods=['POST'])
@@ -493,7 +548,7 @@ def get_injects_for_scenario(scenario_id):
         "time_offset_seconds": i.time_offset_seconds,
         "message": i.message,
         "event_type": i.event_type,
-        "created_at": i.created_at.isoformat()
+        "created_at": iso(i.created_at)
     } for i in scenario.injects]
     return jsonify(injects)
 
@@ -525,28 +580,46 @@ def delete_inject(inject_id):
     db.session.commit()
     return jsonify({"message": "Inject deleted"}), 200
 
+def render_report(scenario):
+    return render_template(
+        'report.html',
+        scenario=scenario,
+        action_logs=sorted(scenario.action_logs, key=lambda log: log.timestamp),
+        forensic_logs=sorted(scenario.forensic_logs, key=lambda log: log.created_at),
+    )
+
+
+def create_pdf(scenario):
+    """Send the report to the Node service and return the PDF bytes."""
+    resp = requests.post(PDF_SERVICE_URL, json={"html": render_report(scenario)}, timeout=30)
+    resp.raise_for_status()
+    return resp.content
+
+
+@app.route('/admin/report/<int:scenario_id>')
+@login_required
+@admin_required
+def view_report(scenario_id):
+    return render_report(Scenario.query.get_or_404(scenario_id))
+
+
 @app.route('/admin/report/<int:scenario_id>/pdf')
 @login_required
 @admin_required
 def generate_pdf_report(scenario_id):
+    scenario = Scenario.query.get_or_404(scenario_id)
     try:
-        scenario = Scenario.query.options(joinedload(Scenario.injects)).get_or_404(scenario_id)
-        rendered_html = render_template('report.html', scenario=scenario)
-
-        resp = requests.post("http://localhost:3000/generate-pdf", json={"html": rendered_html}, timeout=10)
-        resp.raise_for_status()
-
-        return Response(
-            resp.content,
-            mimetype="application/pdf",
-            headers={"Content-Disposition": f"inline; filename=scenario_{scenario_id}.pdf"}
-        )
-    except requests.RequestException as re:
-        logger.error(f"PDF generation error: {re}")
-        return "Failed to generate PDF", 500
-    except Exception as e:
-        logger.error(f"General error in PDF route: {e}")
-        return "Internal Server Error", 500
+        pdf = create_pdf(scenario)
+    except requests.RequestException as exc:
+        logger.error(f"PDF generation error: {exc}")
+        flash("The PDF service isn't running. Start it from the pdf-service folder, "
+              "or open the web report and print it to PDF.")
+        return redirect(url_for('scenario_dashboard', scenario_id=scenario_id))
+    return Response(
+        pdf,
+        mimetype="application/pdf",
+        headers={"Content-Disposition": f"inline; filename=scenario_{scenario_id}.pdf"}
+    )
 
 @app.route('/scenarios/<int:scenario_id>/injects/due', methods=['GET'])
 @login_required
@@ -559,6 +632,8 @@ def get_due_injects(scenario_id):
         start_time = datetime.fromisoformat(start_str)
     except ValueError:
         return jsonify({"error": "Invalid start_time format"}), 400
+    if start_time.tzinfo:  # browsers send times with a timezone; stored times are plain UTC
+        start_time = start_time.astimezone(timezone.utc).replace(tzinfo=None)
     now = datetime.utcnow()
     elapsed = (now - start_time).total_seconds()
     due_injects = [
@@ -584,7 +659,7 @@ def replay_scenario(scenario_id):
     for log in action_logs:
         timeline.append({
             "type": "action",
-            "timestamp": log.timestamp.isoformat(),
+            "timestamp": iso(log.timestamp),
             "user": log.user.username,
             "action_type": log.action_type,
             "details": log.details,
@@ -594,7 +669,7 @@ def replay_scenario(scenario_id):
     for fl in forensic_logs:
         timeline.append({
             "type": "forensic",
-            "timestamp": fl.created_at.isoformat(),
+            "timestamp": iso(fl.created_at),
             "severity": fl.severity,
             "description": fl.description
         })
@@ -606,7 +681,9 @@ def replay_scenario(scenario_id):
 
 @app.route('/dashboard/<int:scenario_id>/log_action', methods=['POST'])
 @login_required
+@any_role_required('lead', 'analyst')
 def log_action(scenario_id):
+    Scenario.query.get_or_404(scenario_id)
     data = request.json
     if not data.get('action_type') or not data.get('details'):
         return jsonify({"error": "Missing action_type or details"}), 400
@@ -619,9 +696,9 @@ def log_action(scenario_id):
     db.session.add(new_log)
     db.session.commit()
 
-    award_badges_for_user(current_user.id)
+    new_badges = award_badges_for_user(current_user.id)
 
-    return jsonify({"message": "Action logged", "id": new_log.id})
+    return jsonify({"message": "Action logged", "id": new_log.id, "new_badges": new_badges})
 
 
 @app.route('/dashboard/<int:scenario_id>/action_logs')
@@ -630,10 +707,10 @@ def get_action_logs(scenario_id):
     logs = ActionLog.query.filter_by(scenario_id=scenario_id).order_by(ActionLog.timestamp.desc()).all()
     return jsonify([{
         "id": log.id,
-        "user": User.query.get(log.user_id).username,
+        "user": log.user.username,
         "action_type": log.action_type,
         "details": log.details,
-        "timestamp": log.timestamp.isoformat()
+        "timestamp": iso(log.timestamp)
     } for log in logs])
 
 
@@ -681,7 +758,7 @@ def api_add_forensic_log(scenario_id):
     description = data.get('description')
     severity = data.get('severity')
     if not description or not severity:
-        return jsonify({"error": "Descriptionand severity required"}), 400
+        return jsonify({"error": "Description and severity required"}), 400
 
     forensic_log = ForensicLog(scenario_id=scenario.id, description=description, severity=severity)
     db.session.add(forensic_log)
@@ -693,6 +770,7 @@ def api_add_forensic_log(scenario_id):
 @app.route('/api/scenario/<int:scenario_id>/log_action', methods=['POST'])
 @require_api_token
 def api_log_action(scenario_id):
+    Scenario.query.get_or_404(scenario_id)
     data = request.json
     required_fields = ['user_id', 'action_type', 'details']
     if not all(field in data for field in required_fields):
@@ -739,13 +817,22 @@ def get_messages(receiver_role):
     if not current_user.check_role(receiver_role):
         abort(403)
     messages = Message.query.filter_by(receiver_role=receiver_role).order_by(Message.timestamp).all()
+
+    def readable(message):
+        if not message.secure:
+            return message.content
+        try:
+            return cipher_suite.decrypt(message.content.encode()).decode()
+        except InvalidToken:
+            return "[encrypted before the last restart]"
+
     return jsonify(
         [
             {
                 "id": m.id,
                 "sender": m.sender.username,
-                "content": m.content,
-                "timestamp": m.timestamp.isoformat(),
+                "content": readable(m),
+                "timestamp": iso(m.timestamp),
                 "predefined": m.is_predefined,
             }
             for m in messages
@@ -775,6 +862,8 @@ def send_message(receiver_role):
 @app.route("/communications/<receiver_role>/chat")
 @login_required
 def communications_page(receiver_role):
+    if not current_user.check_role(receiver_role):
+        abort(403)
     return render_template(
         "communications.html", receiver_role=receiver_role, predefined_messages=PREDEFINED_MESSAGES
     )
@@ -792,17 +881,15 @@ def analysis(scenario_id):
 def analysis_data(scenario_id):
     logs = ActionLog.query.filter_by(scenario_id=scenario_id).order_by(ActionLog.timestamp).all()
     total_actions = len(logs)
-    containment_actions = sum(1 for log in logs if log.action_type == "containment")
-    isolation_actions = sum(1 for log in logs if log.action_type == "isolation")
-    communication_actions = sum(1 for log in logs if log.action_type == "communication")
+    counts = Counter(log.action_type for log in logs)
     user_actions = Counter(log.user.username for log in logs)
     timeline = [
-        {"timestamp": log.timestamp.isoformat(), "user": log.user.username, "action_type": log.action_type, "details": log.details}
+        {"timestamp": iso(log.timestamp), "user": log.user.username, "action_type": log.action_type, "details": log.details}
         for log in logs
     ]
     analysis_result = {
         "total_actions": total_actions,
-        "breakdown": {"containment": containment_actions, "isolation": isolation_actions, "communication": communication_actions},
+        "breakdown": {t: counts.get(t, 0) for t in ACTION_TYPES},
         "user_actions": dict(user_actions),
         "timeline": timeline,
     }
@@ -924,8 +1011,10 @@ def secure_message(data):
     if not user:
         return
     room = data["room"]
-    encrypted_message = cipher_suite.encrypt(data["message"].encode()).decode()
-    emit("receive_message", {"user": user.username, "message": encrypted_message, "timestamp": data.get("timestamp")}, room=room)
+    message_text = data["message"]
+    # Only leads can join this namespace, so they see the text; the database keeps ciphertext.
+    encrypted_message = cipher_suite.encrypt(message_text.encode()).decode()
+    emit("receive_message", {"user": user.username, "message": message_text, "timestamp": data.get("timestamp")}, room=room)
     msg = Message(sender_id=user.id, receiver_role="lead", content=encrypted_message, secure=True, audited=True)
     db.session.add(msg)
     db.session.commit()
@@ -946,4 +1035,6 @@ def make_lead(username):
 
 
 if __name__ == "__main__":
-    socketio.run(app, debug=os.environ.get("FLASK_DEBUG") == "1")
+    # Local use only: this is Flask's development server, bound to 127.0.0.1.
+    socketio.run(app, port=int(os.environ.get("PORT", 5002)),
+                 debug=os.environ.get("FLASK_DEBUG") == "1", allow_unsafe_werkzeug=True)

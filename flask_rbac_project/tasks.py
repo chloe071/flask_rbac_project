@@ -1,28 +1,28 @@
+"""Background jobs. Needs Redis and the Node service in pdf-service/."""
 import os
+from pathlib import Path
+
 from celery import Celery
-from flask import render_template
-from app import app, db
-import time
 
-#Celery configuration
-CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', 'redis://localhost:6379/0')
-CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND', 'redis://localhost:6379/0')
+from app import Scenario, app, create_pdf, db
 
-#Create Celery instance
-celery_app = Celery('tasks', broker=CELERY_BROKER_URL, backend=CELERY_RESULT_BACKEND)
+celery_app = Celery(
+    'tasks',
+    broker=os.getenv('CELERY_BROKER_URL', 'redis://localhost:6379/0'),
+    backend=os.getenv('CELERY_RESULT_BACKEND', 'redis://localhost:6379/0'),
+)
+
+REPORT_DIR = Path(app.instance_path) / "reports"
+
 
 @celery_app.task
 def generate_pdf_async(scenario_id):
-    """
-    Example Celery task to simulate async PDF generation.
-    """
+    """Create a scenario's PDF report and save it in instance/reports/."""
     with app.app_context():
-        # Simulate a heavy process (replace with actual logic)
-        time.sleep(10)
-
-        # Example: log scenario or do db operations
-        # scenario = db.session.query(Scenario).get(scenario_id)
-        # render_template('report.html', scenario=scenario)
-        # (Insert actual PDF generation/storage code here)
-
-        return f"PDF generation for scenario {scenario_id} completed."
+        scenario = db.session.get(Scenario, scenario_id)
+        if scenario is None:
+            raise ValueError(f"No scenario with id {scenario_id}")
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        path = REPORT_DIR / f"scenario_{scenario_id}.pdf"
+        path.write_bytes(create_pdf(scenario))
+        return str(path)

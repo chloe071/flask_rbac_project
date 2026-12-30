@@ -4,10 +4,9 @@ Flask-SQLAlchemy
 Flask-Bcrypt
 Flask-Migrate
 Flask-SocketIO
-eventlet
+simple-websocket
 cryptography
 requests
-markdown2
 Flask-Caching
 celery
 redis

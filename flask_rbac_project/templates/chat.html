@@ -11,9 +11,9 @@
 
 <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
 <script>
-  const namespace = "{{ namespace }}";
-  const room = "{{ room }}";
-  const user = "{{ current_user.username }}";
+  const namespace = {{ namespace|tojson }};
+  const room = {{ room|tojson }};
+  const user = {{ current_user.username|tojson }};
   const socket = io(namespace);
 
   socket.emit('join', {room: room, user: user});

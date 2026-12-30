@@ -10,8 +10,8 @@
 <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
 <script>
 let socket = io();
-const room = "{{ room }}";
-const user = "{{ current_user.username }}";
+const room = {{ room|tojson }};
+const user = {{ current_user.username|tojson }};
 
 socket.emit('join', {room: room, user: user});
 

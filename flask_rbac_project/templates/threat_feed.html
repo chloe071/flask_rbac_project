@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
-<h2>Live Threat Intelligence Feed</h2>
+<h2 class="mt-4">Threat Feed</h2>
+<p class="text-muted">{{ 'Sample indicators plus live headlines from NewsAPI.' if live else 'Sample indicators for training.' }}</p>
 <ul id="threatList"></ul>
 <script>
 function refreshFeed() {

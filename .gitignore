@@ -8,3 +8,4 @@ venv/
 instance/
 *.db
 .pytest_cache/
+demo_data/

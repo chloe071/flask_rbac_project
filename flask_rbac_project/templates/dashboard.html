@@ -6,20 +6,23 @@
 <div class="card shadow rounded mt-4">
   <div class="card-header bg-primary text-white">
     <h3>Welcome, {{ current_user.username }}</h3>
-    <p class="mb-0">{{ role_name | capitalize }} Dashboard</p>
+    <p class="mb-0">Role: {{ role_name }}</p>
   </div>
   <div class="card-body">
-    <p>Access your features below:</p>
-    <ul class="list-unstyled">
-      {% if role_name == 'analyst' %}
-      <li><a href="{{ url_for('list_scenarios') }}" class="btn btn-outline-primary mb-2">View Scenarios</a></li>
-      <li><a href="{{ url_for('analysis', scenario_id=1) }}" class="btn btn-outline-primary mb-2">Analysis Reports</a></li>
-      {% elif role_name == 'lead' %}
-      <li><a href="{{ url_for('lead_dashboard') }}" class="btn btn-outline-primary mb-2">Admin Panel</a></li>
-      <li><a href="{{ url_for('collaborate', room='incident_room') }}" class="btn btn-outline-primary mb-2">Incident Collaboration</a></li>
-      {% elif role_name == 'observer' %}
-      <li><a href="{{ url_for('list_scenarios') }}" class="btn btn-outline-primary mb-2">View Scenarios (Read Only)</a></li>
-      {% endif %}
+    <div class="d-flex flex-wrap gap-2">
+      <a href="{{ url_for('scenarios_page') }}" class="btn btn-outline-primary">Scenarios</a>
+      <a href="{{ url_for('threat_feed_view') }}" class="btn btn-outline-primary">Threat feed</a>
+      <a href="{{ url_for('view_badges') }}" class="btn btn-outline-primary">My badges</a>
+      <a href="{{ url_for('collaborate', room='incident_room') }}" class="btn btn-outline-primary">Incident room</a>
+      {% for role in current_user.roles %}
+      <a href="{{ url_for('chat', role=role.name) }}" class="btn btn-outline-primary">{{ role.name|capitalize }} chat{% if role.name == 'lead' %} (encrypted){% endif %}</a>
+      {% endfor %}
+    </div>
+    <h4 class="mt-4">What this role can do</h4>
+    <ul class="mb-0">
+      <li>View scenarios, replays, and analysis: yes</li>
+      <li>Log response actions: {{ 'yes' if current_user.check_role('analyst') or current_user.check_role('lead') else 'no (read only)' }}</li>
+      <li>Create scenarios, open reports, and use the lead chat: {{ 'yes' if current_user.check_role('lead') else 'no' }}</li>
     </ul>
   </div>
 </div>

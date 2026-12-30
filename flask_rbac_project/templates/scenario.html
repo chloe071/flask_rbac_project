@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+
+{% block title %}{{ scenario.name }}{% endblock %}
+
+{% block content %}
+<h2 class="mt-4">{{ scenario.name }}</h2>
+<p>{{ scenario.description or '' }}</p>
+
+<div class="d-flex flex-wrap gap-2 mb-4">
+  <a class="btn btn-outline-primary" href="{{ url_for('replay_scenario', scenario_id=scenario.id) }}">Replay</a>
+  <a class="btn btn-outline-primary" href="{{ url_for('analysis', scenario_id=scenario.id) }}">Analysis</a>
+  {% if scenario.paths %}
+  <a class="btn btn-outline-primary" href="{{ url_for('branch_scenario', scenario_id=scenario.id) }}">Next stage</a>
+  {% endif %}
+  {% if current_user.check_role('lead') %}
+  <a class="btn btn-outline-secondary" href="{{ url_for('view_report', scenario_id=scenario.id) }}">Web report</a>
+  <a class="btn btn-outline-secondary" href="{{ url_for('generate_pdf_report', scenario_id=scenario.id) }}">PDF report</a>
+  {% endif %}
+</div>
+
+<div class="row g-4">
+  <div class="col-md-6">
+    <h4>Timed events</h4>
+    {% if scenario.injects %}
+    <button id="startBtn" class="btn btn-success btn-sm mb-2">Start exercise</button>
+    {% endif %}
+    <ul id="injects" class="list-group">
+      <li class="list-group-item text-muted">{{ 'Press Start to receive events as they happen.' if scenario.injects else 'This scenario has no timed events.' }}</li>
+    </ul>
+  </div>
+  <div class="col-md-6">
+    <h4>Actions taken</h4>
+    {% if can_log %}
+    <form id="actionForm" class="mb-3">
+      <label class="form-label" for="actionType">Action</label>
+      <select id="actionType" class="form-select mb-2">
+        {% for t in action_types %}<option value="{{ t }}">{{ t|replace('_', ' ')|capitalize }}</option>{% endfor %}
+      </select>
+      <label class="form-label" for="details">What did you do?</label>
+      <input id="details" class="form-control mb-2" required>
+      <button class="btn btn-primary">Log action</button>
+    </form>
+    {% else %}
+    <p class="text-muted">Observers can watch but not log actions.</p>
+    {% endif %}
+    <div id="notice" class="alert alert-success d-none"></div>
+    <ul id="actions" class="list-group"></ul>
+  </div>
+</div>
+
+<script>
+const scenarioId = {{ scenario.id }};
+
+function addItem(list, text) {
+  const li = document.createElement('li');
+  li.className = 'list-group-item';
+  li.textContent = text;
+  list.appendChild(li);
+}
+
+function show(message, ok) {
+  const notice = document.getElementById('notice');
+  notice.textContent = message;
+  notice.className = 'alert ' + (ok ? 'alert-success' : 'alert-danger');
+}
+
+async function loadActions() {
+  const res = await fetch(`/dashboard/${scenarioId}/action_logs`);
+  if (!res.ok) return;
+  const logs = await res.json();
+  const list = document.getElementById('actions');
+  list.innerHTML = '';
+  logs.forEach(l => addItem(list, `${new Date(l.timestamp).toLocaleTimeString()} ${l.user}: ${l.action_type.replaceAll('_', ' ')} - ${l.details}`));
+  if (!logs.length) addItem(list, 'No actions logged yet.');
+}
+
+const form = document.getElementById('actionForm');
+if (form) form.onsubmit = async function (e) {
+  e.preventDefault();
+  const res = await fetch(`/dashboard/${scenarioId}/log_action`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action_type: document.getElementById('actionType').value,
+      details: document.getElementById('details').value.trim()
+    })
+  });
+  if (!res.ok) return show('The action could not be logged.', false);
+  const data = await res.json();
+  document.getElementById('details').value = '';
+  show(data.new_badges.length ? `Action logged. New badge: ${data.new_badges.join(', ')}` : 'Action logged.', true);
+  loadActions();
+};
+
+const startBtn = document.getElementById('startBtn');
+if (startBtn) startBtn.onclick = function () {
+  const started = encodeURIComponent(new Date().toISOString());
+  startBtn.disabled = true;
+  startBtn.textContent = 'Exercise running';
+  async function poll() {
+    const res = await fetch(`/scenarios/${scenarioId}/injects/due?start_time=${started}`);
+    if (!res.ok) return;
+    const due = await res.json();
+    const list = document.getElementById('injects');
+    list.innerHTML = '';
+    due.sort((a, b) => a.time_offset_seconds - b.time_offset_seconds)
+       .forEach(i => addItem(list, `+${i.time_offset_seconds}s [${i.event_type}] ${i.message}`));
+    if (!due.length) addItem(list, 'Waiting for the first event...');
+  }
+  poll();
+  setInterval(poll, 2000);
+};
+
+loadActions();
+setInterval(loadActions, 5000);
+</script>
+{% endblock %}
